@@ -5,6 +5,7 @@ CREATE TABLE IF NOT EXISTS users (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     email VARCHAR(255) UNIQUE NOT NULL,
     password_hash TEXT,
+    pin_hash TEXT,
     timezone VARCHAR(50) DEFAULT 'Asia/Manila',
     birth_year INTEGER,
     tracking_goal VARCHAR(30) DEFAULT 'track_cycle',
@@ -55,6 +56,7 @@ CREATE TABLE IF NOT EXISTS daily_logs (
 );
 
 -- Idempotent migrations for existing databases
+ALTER TABLE users ADD COLUMN IF NOT EXISTS pin_hash TEXT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS birth_year INTEGER;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS tracking_goal VARCHAR(30) DEFAULT 'track_cycle';
 ALTER TABLE users ADD COLUMN IF NOT EXISTS typical_cycle_length INTEGER DEFAULT 28;

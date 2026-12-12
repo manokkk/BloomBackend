@@ -68,6 +68,7 @@ interface UserProfileRecord extends UserCycleProfile {
   id: string;
   email?: string;
   timezone?: string;
+  has_pin?: boolean;
 }
 
 const DEFAULT_PROFILE: UserCycleProfile = {
@@ -112,6 +113,7 @@ interface MemoryUserRecord extends UserCycleProfile {
   id: string;
   email: string;
   password_hash: string;
+  pin_hash?: string | null;
   timezone: string;
 }
 
@@ -143,7 +145,8 @@ function sanitizeOptionalString(value: unknown, allowed?: readonly string[]): st
 async function getUserProfile(userId: string): Promise<UserProfileRecord> {
   if (isDatabaseConfigured) {
     const result = await pool.query<UserProfileRecord>(
-      `SELECT id, email, timezone, birth_year, tracking_goal, typical_cycle_length,
+      `SELECT id, email, timezone, (pin_hash IS NOT NULL) AS has_pin,
+              birth_year, tracking_goal, typical_cycle_length,
               typical_period_length, typical_luteal_length, cycles_are_regular,
               contraception_type, health_conditions, onboarding_completed
        FROM users WHERE id = $1 LIMIT 1`,
@@ -153,7 +156,9 @@ async function getUserProfile(userId: string): Promise<UserProfileRecord> {
       return result.rows[0];
     }
   }
-  return memoryProfiles.get(userId) || { id: userId, ...DEFAULT_PROFILE };
+  const memProfile = memoryProfiles.get(userId) || { id: userId, ...DEFAULT_PROFILE };
+  const memUser = Array.from(memoryUsers.values()).find((u) => u.id === userId);
+  return { ...memProfile, has_pin: Boolean(memUser?.pin_hash) };
 }
 
 /**
@@ -243,6 +248,7 @@ app.post('/api/auth/signup', async (req: Request, res: Response) => {
         id: userId,
         email,
         timezone,
+        has_pin: false,
       },
     });
   } catch (err: any) {
@@ -269,6 +275,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       id: string;
       email: string;
       password_hash: string | null;
+      pin_hash?: string | null;
       timezone: string;
     } | null = null;
 
@@ -277,9 +284,10 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
         id: string;
         email: string;
         password_hash: string | null;
+        pin_hash: string | null;
         timezone: string;
       }>(
-        'SELECT id, email, password_hash, timezone FROM users WHERE email = $1 LIMIT 1',
+        'SELECT id, email, password_hash, pin_hash, timezone FROM users WHERE email = $1 LIMIT 1',
         [email]
       );
       userRecord = result.rows[0] || null;
@@ -304,12 +312,149 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
         id: userRecord.id,
         email: userRecord.email,
         timezone: userRecord.timezone,
+        has_pin: Boolean(userRecord.pin_hash),
       },
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message || 'Authentication error' });
   }
 });
+
+const PIN_REGEX = /^\d{4}$/;
+const PIN_MAX_ATTEMPTS = 5;
+const PIN_LOCKOUT_MS = 15 * 60 * 1000;
+const pinAttemptTracker = new Map<string, { count: number; resetAt: number }>();
+
+/**
+ * 1b-i. Set or Update 4-Digit Quick Unlock PIN (Hashed in DB)
+ * PUT /api/auth/pin
+ */
+app.put(
+  '/api/auth/pin',
+  authenticateSession,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const userId = req.user?.id;
+      const pin = String(req.body.pin || '').trim();
+
+      if (!userId) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+
+      if (!PIN_REGEX.test(pin)) {
+        res.status(400).json({ error: 'PIN must be exactly 4 digits.' });
+        return;
+      }
+
+      const pinHash = hashPassword(pin);
+
+      if (isDatabaseConfigured) {
+        const result = await pool.query<{ id: string }>(
+          'UPDATE users SET pin_hash = $2 WHERE id = $1 RETURNING id',
+          [userId, pinHash]
+        );
+        if (result.rows.length === 0) {
+          res.status(404).json({ error: 'User not found.' });
+          return;
+        }
+      } else {
+        const memUser = Array.from(memoryUsers.values()).find((u) => u.id === userId);
+        if (memUser) {
+          memUser.pin_hash = pinHash;
+        }
+      }
+
+      pinAttemptTracker.delete(userId);
+      res.status(200).json({
+        has_pin: true,
+        message: '4-digit PIN saved securely.',
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to save PIN' });
+    }
+  }
+);
+
+/**
+ * 1b-ii. Verify 4-Digit Quick Unlock PIN (Requires active 7-day JWT session)
+ * POST /api/auth/verify-pin
+ */
+app.post(
+  '/api/auth/verify-pin',
+  authenticateSession,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const userId = req.user?.id;
+      const pin = String(req.body.pin || '').trim();
+
+      if (!userId) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+
+      if (!PIN_REGEX.test(pin)) {
+        res.status(400).json({ valid: false, error: 'PIN must be exactly 4 digits.' });
+        return;
+      }
+
+      const now = Date.now();
+      const tracker = pinAttemptTracker.get(userId);
+      if (tracker && tracker.resetAt > now && tracker.count >= PIN_MAX_ATTEMPTS) {
+        res.status(429).json({
+          valid: false,
+          error:
+            'Too many incorrect PIN attempts. Try again in 15 minutes or log in with your email and password.',
+        });
+        return;
+      }
+
+      let storedPinHash: string | null = null;
+      if (isDatabaseConfigured) {
+        const result = await pool.query<{ pin_hash: string | null }>(
+          'SELECT pin_hash FROM users WHERE id = $1 LIMIT 1',
+          [userId]
+        );
+        storedPinHash = result.rows[0]?.pin_hash || null;
+      } else {
+        const memUser = Array.from(memoryUsers.values()).find((u) => u.id === userId);
+        storedPinHash = memUser?.pin_hash || null;
+      }
+
+      if (!storedPinHash) {
+        res.status(400).json({
+          valid: false,
+          error: 'No 4-digit PIN is set for this account yet.',
+        });
+        return;
+      }
+
+      if (verifyPassword(pin, storedPinHash)) {
+        pinAttemptTracker.delete(userId);
+        res.status(200).json({ valid: true });
+        return;
+      }
+
+      const nextCount = tracker && tracker.resetAt > now ? tracker.count + 1 : 1;
+      pinAttemptTracker.set(userId, {
+        count: nextCount,
+        resetAt: tracker && tracker.resetAt > now ? tracker.resetAt : now + PIN_LOCKOUT_MS,
+      });
+
+      const remaining = Math.max(0, PIN_MAX_ATTEMPTS - nextCount);
+      res.status(403).json({
+        valid: false,
+        remaining_attempts: remaining,
+        error:
+          remaining > 0
+            ? `Incorrect PIN. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`
+            : 'Too many incorrect PIN attempts. Please log in with your email and password.',
+      });
+    } catch (err: any) {
+      res.status(500).json({ valid: false, error: err.message || 'PIN verification error' });
+    }
+  }
+);
 
 /**
  * 1c. Onboarding & Baseline Cycle Profile Endpoints
